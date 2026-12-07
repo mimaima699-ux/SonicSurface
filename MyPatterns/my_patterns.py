@@ -33,6 +33,7 @@ my_patterns.py — SonicSurface 自制图案生成 / 声场预览 / 串口发送
 from __future__ import annotations
 
 import argparse
+import itertools
 import threading
 import time
 from functools import lru_cache
@@ -47,6 +48,7 @@ PREVIEW_DIR = Path(__file__).resolve().parent / "results/previews"
 # ----------------------------------------------------------------------
 PHASE_DIVS = 32          # 相位级数(0..31,32 = 换能器关闭)
 N_EMITTERS = 256         # 16x16
+DEFAULT_TACTILE_FREQ_HZ = 130.0
 WAVELENGTH = 0.00865     # 25 degC 空气中 40kHz 声波波长 [m]
 APERTURE = 0.009         # 活塞模型发射口径 [m]
 K = 2.0 * np.pi / WAVELENGTH
@@ -462,12 +464,38 @@ def field_at(points, phases):
     return _propagators(points).T @ src
 
 
-def focus_probe_points(height=0.12, offset=0.04):
+def focus_probe_points(height=0.12, offset=None, *, corners=False, orientation=None):
     """Fixed test positions for checking the physical +X/+Z directions."""
     if not np.isfinite(height) or not 0.07 <= height <= 0.20:
         raise ValueError("probe height must be 0.07-0.20 m")
-    if not np.isfinite(offset) or not 0.01 <= offset <= 0.06:
+    if offset is None and not corners:
+        offset = 0.04
+    if offset is not None and (not np.isfinite(offset) or not 0.01 <= offset <= 0.06):
         raise ValueError("probe offset must be 0.01-0.06 m")
+    if orientation is not None and not corners:
+        raise ValueError("--orientation 需要与 --corners 一起使用")
+    if corners:
+        if offset is None:
+            x_min, _, z_min = EMITTERS.min(axis=0)
+            x_max, _, z_max = EMITTERS.max(axis=0)
+        else:
+            x_min, x_max = CENTER[0] - offset, CENTER[0] + offset
+            z_min, z_max = CENTER[2] - offset, CENTER[2] + offset
+        if orientation is not None:
+            from board_calibration import board_object_points
+
+            grid = board_object_points(orientation)
+            points = []
+            for name, index in (("左上", 0), ("右上", 15),
+                                ("右下", 255), ("左下", 240)):
+                x, _, z = grid[index] - CENTER
+                points.append((name, (x_max if x > 0 else x_min, height,
+                                      z_max if z > 0 else z_min)))
+            return points
+        return [("-X +Z", (x_min, height, z_max)),
+                ("+X +Z", (x_max, height, z_max)),
+                ("+X -Z", (x_max, height, z_min)),
+                ("-X -Z", (x_min, height, z_min))]
     return [("CENTER", (0.0, height, 0.0)),
             ("+X", (offset, height, 0.0)),
             ("-X", (-offset, height, 0.0)),
@@ -657,6 +685,10 @@ class Board:
         """发送一副相位并 commit(253)。phases: 256 个弧度;NaN → 关闭该通道。"""
         self._write(bytes([254]) + phase_payload(phases) + bytes([253]))
 
+    def stage(self, phases):
+        """Write the inactive buffer without swapping it into the output."""
+        self._write(bytes([254]) + phase_payload(phases))
+
     def off(self):
         self.send(np.full(N_EMITTERS, np.nan))
 
@@ -704,9 +736,8 @@ class Modulator:
         self._is_on = False
 
     def start(self):
-        # 预装:图案入前台,关闭图入前台(此刻静默,图案转后台)
-        self.board.send(self.pattern)
-        self.board.send(np.full(N_EMITTERS, np.nan))
+        self.board.off()
+        self.board.stage(self.pattern)
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
         return self
@@ -732,8 +763,9 @@ class Modulator:
                 if self._stop.is_set():
                     break
                 with self.board.lock:
-                    self.board.send_commit()       # → 关
-                    self._is_on = False
+                    if self._is_on:
+                        self.board.send_commit()   # → 关
+                        self._is_on = False
                 self._wait((1.0 - self.duty) / self.freq)
         except Exception as exc:
             self.error = exc
@@ -744,17 +776,18 @@ class Modulator:
                 pass
 
     def set_pattern(self, phases, silent_swap=False):
-        """原子更新双缓冲:新图案和关闭图各写一帧,保持后续 commit 交替。"""
+        """Update the inactive ON pattern while the output stays off."""
         if self.error is not None:
             raise RuntimeError("modulation thread failed") from self.error
         if self._stop.is_set():
             raise RuntimeError("modulator is stopped")
-        self.pattern = np.asarray(phases, float).copy()
+        pattern = np.asarray(phases, float).copy()
         with self.board.lock:
-            self.board.send(self.pattern)
-            self.board.send(np.full(N_EMITTERS, np.nan))
             if self._is_on:
                 self.board.send_commit()
+                self._is_on = False
+            self.board.stage(pattern)
+            self.pattern = pattern
 
     def stop(self, turn_off=True):
         """停止调制;turn_off=True 时再发关闭图保证静默。
@@ -845,6 +878,48 @@ def animate(board, frames, fps=20):
         print("emission off")
 
 
+def animate_modulated(board, frames, fps=20, freq=DEFAULT_TACTILE_FREQ_HZ, duty=0.2,
+                     duration=None):
+    """Move a modulated focus while updating only the inactive phase buffer."""
+    if not 0 < fps <= 30 or not 100 <= freq <= 200 or not 0 < duty <= 0.5:
+        raise ValueError("modulated anim requires 0<fps<=30, 100-200Hz, duty<=0.5")
+    if duration is not None and duration <= 0:
+        raise ValueError("anim duration must be positive")
+    mod = None
+    failure = None
+    end = None if duration is None else time.perf_counter() + duration
+    next_frame = time.perf_counter()
+    try:
+        for phases in frames:
+            if end is not None and time.perf_counter() >= end:
+                break
+            if mod is None:
+                mod = Modulator(board, phases, freq=freq, duty=duty).start()
+            else:
+                mod.set_pattern(phases)
+            if mod.error is not None:
+                raise RuntimeError("animation modulation failed") from mod.error
+            next_frame += 1.0 / fps
+            remaining = next_frame - time.perf_counter()
+            if end is not None:
+                remaining = min(remaining, end - time.perf_counter())
+            if remaining > 0:
+                time.sleep(remaining)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            if mod is not None:
+                mod.stop()
+                failure = mod.error
+            else:
+                board.off()
+        finally:
+            print("emission off")
+    if failure is not None:
+        raise RuntimeError("animation modulation failed") from failure
+
+
 def play_depth_frames(board, frames, fps=20.0, duration=3.0):
     """Cycle precomputed depth frames for a bounded time, then turn all channels off."""
     if not 0 < fps <= 30 or duration <= 0:
@@ -863,7 +938,7 @@ def play_depth_frames(board, frames, fps=20.0, duration=3.0):
     return index
 
 
-def burst(board, dist=0.12, dur=1.5, freq=200.0, duty=0.7, pattern=None):
+def burst(board, dist=0.12, dur=1.5, freq=DEFAULT_TACTILE_FREQ_HZ, duty=0.7, pattern=None):
     """按钮式强超声爆发:图案(默认焦点)与关闭图预装入 FPGA 双缓冲,然后以
     freq Hz 交替 commit(单字节 253)→ 40kHz 载波被调制成 freq Hz 的强触觉脉冲。
     duty 为开通占空比(默认 0.7):平均辐射力 ∝ duty,越高越"顶"。
@@ -1001,24 +1076,29 @@ def _build_parser():
     sp("ports", help="列出串口")
     sp("off", help="关闭发射")
 
-    s = sp("focusprobe", help="限时触觉焦点方向检查:中心、±X、±Z")
+    s = sp("focusprobe", help="限时触觉焦点方向检查:中心、轴向或四角")
     s.set_defaults(dist=0.12)
-    s.add_argument("--offset", type=float, default=0.04,
-                   help="离中心的横向距离 [m],默认 0.04")
+    s.add_argument("--offset", type=float,
+                   help="横向偏移 [m]；轴向测试默认 0.04，四角测试默认最外侧阵元")
     s.add_argument("--dur", type=float, default=8.0,
                    help="每个焦点的发射时间 [s],默认 8,最多 15")
-    s.add_argument("--freq", type=float, default=200.0,
-                   help="触觉开关调制频率 [Hz],默认 200")
+    s.add_argument("--freq", type=float, default=DEFAULT_TACTILE_FREQ_HZ,
+                   help="触觉开关调制频率 [Hz],默认 %(default)g")
     s.add_argument("--duty", type=float, default=0.2,
                    help="调制开通占空比,默认 0.2,最多 0.5")
     s.add_argument("--static", action="store_true",
                    help="关闭开关调制,用连续静态声场对照")
     s.add_argument("--live-update", action="store_true",
-                   help="五步共用一个调制器,按手部跟踪的 set_pattern 路径换焦点")
+                   help="各点共用一个调制器，按手部跟踪的方式换焦点")
     s.add_argument("--algorithm", choices=("normal", "suppress"), default="normal",
                    help="suppress=实验性近场副峰抑制;仅此限时测试命令可用")
-    s.add_argument("--point", type=float, nargs=2, metavar=("X", "Z"),
-                   help="仅测试指定 x/z 点 [m],用于对角点对照")
+    positions = s.add_mutually_exclusive_group()
+    positions.add_argument("--point", type=float, nargs=2, metavar=("X", "Z"),
+                           help="仅测试指定 x/z 点 [m]")
+    positions.add_argument("--corners", action="store_true",
+                           help="依次测试阵列四角上方的焦点")
+    s.add_argument("--orientation", metavar="DIRECTION",
+                   help="按指定画面方向依次测试左上、右上、右下、左下，例如 up-right")
 
     s = sp("focus", help="单焦点")
     s.add_argument("x", type=float, nargs="?", default=0.0)
@@ -1046,7 +1126,7 @@ def _build_parser():
     s.add_argument("--method", choices=("array", "gradient", "gradient_smooth", "backprop", "direct", "paper"), default="array",
                    help="array=GS;gradient=GS精修;gradient_smooth=亮区平滑;backprop=单次反传;direct=无GS直接优化;paper=论文原版")
     s.add_argument("--mod", type=float, default=None,
-                   help="给定调制频率(如 200)则图案以 200Hz 开关调制发射,手掌可感")
+                   help="给定开关调制频率 [Hz],例如 --mod 130")
     s.add_argument("--dur", type=float, default=3.0, help="调制发射持续秒数(配 --mod)")
     s.add_argument("--iters", type=int, default=50)
     s.add_argument("--quant-refine", action="store_true",
@@ -1087,14 +1167,15 @@ def _build_parser():
     s = sp("steer", help="波束偏转(小角度)")
     s.add_argument("angle", type=float, help="偏向 +x 的角度 [deg]")
 
-    s = sp("burst", help="按钮式强超声爆发(200Hz 调制,默认 70%% 占空比)")
+    s = sp("burst", help="按钮式强超声爆发")
     s.add_argument("x", type=float, nargs="?", default=0.0)
     s.add_argument("z", type=float, nargs="?", default=0.0)
     s.add_argument("--kind", choices=("focus", "trap", "vortex", "twin", "bottle"),
                    default="focus", help="图案类型(trap=高精度触觉焦点)")
     s.add_argument("--m", type=int, default=1, help="vortex 拓扑荷")
     s.add_argument("--dur", type=float, default=1.5, help="持续秒数")
-    s.add_argument("--freq", type=float, default=200.0, help="调制频率 Hz")
+    s.add_argument("--freq", type=float, default=DEFAULT_TACTILE_FREQ_HZ,
+                   help="调制频率 [Hz],默认 %(default)g")
     s.add_argument("--duty", type=float, default=0.7, help="开通占空比 0.1~0.9,越高冲击力越强")
 
     s = sp("tap", help="单击脉冲:50ms 全功率焦点,几乎无声,像被按了一下")
@@ -1133,6 +1214,12 @@ def _build_parser():
     s.add_argument("--x1", type=float, default=0.05)
     s.add_argument("--n", type=int, default=60)
     s.add_argument("--m", type=int, default=1)
+    s.add_argument("--mod", type=float, default=None,
+                   help="触觉开关调制 [100-200 Hz],例如 --mod 130;仅 anim orbit focus")
+    s.add_argument("--duty", type=float, default=0.2,
+                   help="--mod 时的开通占空比,最多 0.5")
+    s.add_argument("--dur", type=float, default=None,
+                   help="--mod 限时发射秒数;省略时按 Ctrl+C 停止")
     s.add_argument("--pa", type=_xz, default="0.03,0", help="mpx 组A 中心 x,z")
     s.add_argument("--pb", type=_xz, default="-0.03,0", help="mpx 组B 中心 x,z")
     s.add_argument("--paths", nargs="+", help="images 轮播图片")
@@ -1145,9 +1232,17 @@ def main(argv=None):
     if args.cmd == "ports":
         Board.list_ports()
         return
+    if args.cmd == "anim" and args.mod is not None:
+        if args.type != "orbit" or args.kind != "focus":
+            raise SystemExit("--mod 当前仅支持 anim orbit --kind focus")
+        if not 0 < args.fps <= 30 or not 100 <= args.mod <= 200 or not 0 < args.duty <= 0.5:
+            raise SystemExit("调制圆轨道要求 0<fps<=30、100<=mod<=200、0<duty<=0.5")
+        if args.dur is not None and not 0 < args.dur <= 60:
+            raise SystemExit("--dur 须在 0-60 秒之间")
     if args.cmd == "focusprobe":
         try:
-            points = focus_probe_points(args.dist, args.offset)
+            points = focus_probe_points(args.dist, args.offset, corners=args.corners,
+                                        orientation=args.orientation)
             if args.point is not None:
                 x, z = args.point
                 if not np.isfinite([x, z]).all() or max(abs(x), abs(z)) > 0.06:
@@ -1439,7 +1534,11 @@ def main(argv=None):
                 if not args.paths:
                     raise SystemExit("anim images 需要 --paths a.png b.png ...")
                 frames = frames_images(args.paths, dist=args.dist, fps=args.fps)
-            animate(b, frames, fps=args.fps)
+            if args.mod is None:
+                animate(b, frames, fps=args.fps)
+            else:
+                animate_modulated(b, itertools.cycle(frames), fps=args.fps,
+                                 freq=args.mod, duty=args.duty, duration=args.dur)
         elif args.cmd == "image3d" and args.mode == "sequential":
             count = play_depth_frames(b, frames, fps=args.fps, duration=args.dur)
             print(f"image3d: sent {count} frames; emission off")

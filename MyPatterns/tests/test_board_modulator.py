@@ -20,11 +20,13 @@ class FakeSerial:
     def __init__(self, port=None, baudrate=9600, timeout=None, write_timeout=None, **kw):
         self.port, self.baudrate = port, baudrate
         self.stream = bytearray()
+        self.writes = []
         self._lock = threading.Lock()
         self.write_delay = 0.0
 
     def write(self, data):
         data = bytes(data)
+        self.writes.append(data)
         for i in range(0, len(data), 64):
             if self.write_delay:
                 time.sleep(self.write_delay)
@@ -51,10 +53,20 @@ def parse_frames(stream):
     while i < len(stream):
         b = stream[i]
         if b == 254:
-            if i + 257 >= len(stream) or stream[i + 257] != 253:
+            if i + 256 >= len(stream):
                 raise ValueError(f"corrupt pattern frame at byte {i}")
-            yield "pattern", bytes(stream[i + 1:i + 257])
-            i += 258
+            payload = bytes(stream[i + 1:i + 257])
+            if any(value > 32 for value in payload):
+                raise ValueError(f"invalid phase byte at {i}")
+            if i + 257 < len(stream) and stream[i + 257] == 253:
+                yield "pattern", payload
+                i += 258
+            elif (i + 257 < len(stream) and stream[i + 257] == 254
+                  or i + 257 == len(stream)):
+                yield "stage", payload
+                i += 257
+            else:
+                raise ValueError(f"corrupt pattern frame at byte {i}")
         elif b == 253:
             yield "commit", None
             i += 1
@@ -143,7 +155,7 @@ class FocusProbeTests(unittest.TestCase):
                         read_input=lambda _: "", wait=lambda _: None,
                         phase_for_position=lambda _: np.zeros(256))
         frames = [payload for kind, payload in parse_frames(fake.stream)
-                  if kind == "pattern"]
+                  if kind in ("pattern", "stage")]
         self.assertEqual(frames[1], bytes(256))
         self.assertEqual(frames[-1], bytes([32]) * 256)
 
@@ -156,7 +168,7 @@ class FocusProbeTests(unittest.TestCase):
         run_focus_probe(board, points, 0.1, read_input=lambda _: next(answers),
                         wait=lambda _: None)
         frames = [payload for kind, payload in parse_frames(fake.stream)
-                  if kind == "pattern"]
+                  if kind in ("pattern", "stage")]
         self.assertEqual(len(frames), 6)
         self.assertTrue(all(payload == bytes([32]) * 256
                             for payload in frames[::2]))
@@ -171,14 +183,14 @@ class FocusProbeTests(unittest.TestCase):
                         read_input=lambda _: "", wait=lambda _: None,
                         freq=200, duty=0.2, live_update=True)
         frames = [payload for kind, payload in parse_frames(fake.stream)
-                  if kind == "pattern"]
+                  if kind in ("pattern", "stage")]
         off = bytes([32]) * 256
         center = my_patterns.phase_payload(my_patterns.phases_focus(points[0][1]))
         side = my_patterns.phase_payload(my_patterns.phases_focus(points[1][1]))
-        self.assertEqual(frames[:3], [off, off, off])
-        self.assertEqual(frames[3:7], [center, off, off, off])
-        self.assertEqual(frames[7:11], [side, off, off, off])
+        self.assertEqual(frames[:4], [off, off, off, center])
+        self.assertEqual(frames[4:7], [off, side, off])
         self.assertEqual(frames[-1], off)
+        self.assertEqual(sum(len(data) == 257 for data in fake.writes), 5)
 
     def test_live_update_probe_stops_on_interrupt(self):
         board, fake = make_board()
@@ -191,7 +203,7 @@ class FocusProbeTests(unittest.TestCase):
                             read_input=lambda _: "", wait=interrupt,
                             freq=200, duty=0.2, live_update=True)
         frames = [payload for kind, payload in parse_frames(fake.stream)
-                  if kind == "pattern"]
+                  if kind in ("pattern", "stage")]
         self.assertEqual(frames[-1], bytes([32]) * 256)
 
     def test_probe_turns_off_on_interrupted_wait(self):
@@ -255,6 +267,40 @@ class FocusProbeTests(unittest.TestCase):
 
 
 class ModulatorTests(unittest.TestCase):
+    def test_pattern_update_stays_off_while_phase_bytes_are_written(self):
+        board, fake = make_board()
+        old = my_patterns.phases_focus((0.0, 0.12, 0.0))
+        new = my_patterns.phases_focus((0.04, 0.12, 0.0))
+        mod = Modulator(board, old, freq=100.0, duty=0.2).start()
+        time.sleep(0.012)
+        mod.set_pattern(new)
+        mod.stop()
+        front, back = None, None
+        off = bytes([32]) * 256
+        new_payload = my_patterns.phase_payload(new)
+        for data in fake.writes:
+            if data == b"\xfd":
+                front, back = back, front
+            elif data[0] == 254 and len(data) == 258:
+                back = data[1:257]
+                front, back = back, front
+            elif data[0] == 254 and len(data) == 257:
+                self.assertTrue(front is None or front == off)
+                back = data[1:]
+                if back == new_payload:
+                    self.assertEqual(front, off)
+
+    def test_modulated_orbit_updates_focus_and_turns_off(self):
+        board, fake = make_board()
+        frames = my_patterns.frames_orbit(dist=0.12, radius=0.03, n=4)
+        my_patterns.animate_modulated(board, frames, fps=20, freq=200,
+                                     duty=0.2)
+        staged = [data[1:] for data in fake.writes
+                  if data[0] == 254 and len(data) == 257]
+        self.assertEqual(len(staged), 4)
+        self.assertEqual(len(set(staged)), 4)
+        self.assertEqual(list(parse_frames(fake.stream))[-1][1], bytes([32]) * 256)
+
     def test_preload_pattern_updates_and_stop(self):
         board, fake = make_board()
         pat = my_patterns.phases_focus((0.0, 0.12, 0.0))
@@ -269,10 +315,14 @@ class ModulatorTests(unittest.TestCase):
         frames = list(parse_frames(fake.stream))
         kinds = [k for k, _ in frames]
         payloads = [p for k, p in frames if k == "pattern"]
-        self.assertEqual(kinds[0], "pattern")            # 预装:图案
-        self.assertEqual(payloads[1], bytes([32]) * 256)  # 预装:关闭图
-        self.assertNotEqual(payloads[2], payloads[0])     # set_pattern 新图案
-        self.assertEqual(payloads[3], bytes([32]) * 256)  # 更新后仍有关闭图
+        self.assertEqual(kinds[0], "pattern")
+        self.assertEqual(payloads[0], bytes([32]) * 256)
+        self.assertEqual(payloads[1], my_patterns.phase_payload(pat))
+        self.assertEqual(payloads[2], my_patterns.phase_payload(
+            my_patterns.phases_focus((0.01, 0.12, 0.0))))
+        self.assertTrue(all(data[0] == 254 and len(data) == 257
+                            for data in fake.writes if len(data) == 257))
+        self.assertGreaterEqual(sum(len(data) == 257 for data in fake.writes), 2)
         self.assertEqual(payloads[-1], bytes([32]) * 256) # stop 的 off
         self.assertLess(mod.cycles - cycles_before_stop, 5)   # stop 及时生效
         n_after_stop = len(fake.stream)
@@ -299,19 +349,22 @@ class ModulatorTests(unittest.TestCase):
         time.sleep(0.035)
         mod.stop()
         events = list(parse_frames(fake.stream))
-        old_payload = next(p for kind, p in events if kind == "pattern")
-        front = None
-        back = None
+        off = bytes([32]) * 256
+        old_payload = my_patterns.phase_payload(old)
+        new_payload = my_patterns.phase_payload(new)
+        front, back = None, None
         updated = False
         for kind, payload in events:
             if kind == "pattern":
                 back = payload
                 front, back = back, front
-                if payload != old_payload and payload != bytes([32]) * 256:
-                    updated = True
+            elif kind == "stage":
+                back = payload
+                updated |= payload == new_payload
             else:
                 front, back = back, front
             if updated and front is not None:
+                self.assertIn(front, (new_payload, off))
                 self.assertNotEqual(front, old_payload)
 
     def test_commit_timeout_is_not_retried_and_modulator_stops(self):

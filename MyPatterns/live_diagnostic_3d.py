@@ -36,7 +36,8 @@ class LiveDiagnostic3D:
     estimates. Closing this window asks the tracking loop to stop and turn off.
     """
 
-    def __init__(self, dry=False, freq=200.0, duty=0.7, no_mod=False,
+    def __init__(self, dry=False, freq=my_patterns.DEFAULT_TACTILE_FREQ_HZ,
+                 duty=0.7, no_mod=False,
                  scene_interval=0.33, field_interval=0.5,
                  render_interval=0.2, plotter=None, sampler=None,
                  clock=time.perf_counter):

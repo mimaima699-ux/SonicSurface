@@ -2005,7 +2005,7 @@ def calibrate(cam=0, save=CALIB_PATH, grid=3, span=0.06, backend=None,
 # ======================================================================
 
 def run_tracking(calib=None, port=None, kind="focus", dist=0.12, m=1,
-                 freq=200.0, duty=0.7, no_mod=False, cam=0, dry=False,
+                 freq=my_patterns.DEFAULT_TACTILE_FREQ_HZ, duty=0.7, no_mod=False, cam=0, dry=False,
                  sim=False, sim_seconds=8.0, deadband_m=None, lost_s=0.5,
                  bounds=DEFAULT_BOUNDS, backend=None, realsense=False,
                  target="index_tip", experimental=False, max_seconds=None,
@@ -2504,7 +2504,8 @@ def main(argv=None):
                    default="focus")
     t.add_argument("--m", type=int, default=1)
     t.add_argument("--dist", type=float, default=0.12, help="仅 --sim 使用的合成高度 [m]")
-    t.add_argument("--freq", type=float, default=200.0, help="调制频率 Hz")
+    t.add_argument("--freq", type=float, default=my_patterns.DEFAULT_TACTILE_FREQ_HZ,
+                   help="调制频率 [Hz],默认 %(default)g")
     t.add_argument("--duty", type=float, default=0.7)
     t.add_argument("--no-mod", action="store_true", help="不调制,直接逐帧发送")
     t.add_argument("--deadband", type=float, default=None,

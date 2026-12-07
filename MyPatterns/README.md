@@ -69,6 +69,16 @@ py -3.13 MyPatterns/my_patterns.py vortex 0 0 --m 2 --preview --port COM4
 | `anim orbit/scan/spin/mpx/images` | 动画(Ctrl+C 停止并关发射) | `anim orbit --kind vortex --port COM4` |
 | `off` | 关闭发射 | `off` |
 
+焦点沿圆轨道移动并进行 130 Hz 触觉调制（20% 占空比，10 秒后关断）。
+
+```powershell
+.\ultrasound_solver\.venv\Scripts\python.exe -X utf8 MyPatterns\my_patterns.py anim orbit --kind focus --radius 0.03 --dist 0.12 --fps 20 --mod 130 --duty 0.2 --dur 10 --port COM8
+```
+
+`--mod` 当前只支持 `anim orbit --kind focus`。焦点位置按 `--fps` 更新，
+130 Hz 是每个位置的开关调制频率。单帧相位传输约
+11ms，在 20fps 下可运行；按 Ctrl+C 或到达 `--dur` 后发送关闭图案。
+
 公共参数:`--port`(COM 名或序号)、`--dist`(距离,默认 0.16 m)、`--preview`/`--save`/`--dry`、`--axis y|z|x`(预览切面)、`--fps`(动画帧率)。
 
 ### 图片梯度精修
@@ -125,7 +135,7 @@ cd D:\Mima\SonicSurface
 
 `sequential` 输出目标/各深度实得声场的对照图和同名 JSON；`static` 还输出 `_side.png` 侧视图。两种模式都使用 FPGA 对应的 32 档相位量化后评价。2026-10-20 的 F@12 cm、A@16 cm 离线试算：单焦点的另一深度幅度约为本层的 22%/29%，但密集图片的跨层笔画幅度仍达本层约 88%/90%。`sequential` 生成两帧 GS 约 0.3-0.4 秒，本层 MSE 为 0.050/0.034。`static` 优化约 0.13 秒，MSE 为 0.194/0.101，侧视可见明显轴向延伸。**这组结果不能证明可分辨的 3D 触觉**；真实深度分辨率需要声场测量和手部实验。少量焦点的深度分离效果明显好于密集图片，后续触觉方案应从稀疏焦点路径和手的位置跟踪着手。
 
-可显式指定 `--port COM8 --dur 3 --fps 20` 播放 `sequential` 的两帧，结束时自动发送关闭帧。完整串口相位帧在 230400 baud 下理论传输约 11 ms，故限制在 30 fps；此模式没有 200 Hz 幅度调制，触觉效果可能很弱。`static` 可以用 `--mod 200 --dur 3 --port COM8` 做限时调制，但仿真质量较差。先用 `--dry` 查看指标，且设备实际端口须以当次连接情况为准。
+可显式指定 `--port COM8 --dur 3 --fps 20` 播放 `sequential` 的两帧，结束时自动发送关闭帧。完整串口相位帧在 230400 baud 下理论传输约 11 ms，故限制在 30 fps，此模式不支持幅度调制，触觉效果可能很弱。`static` 可以用 `--mod 130 --dur 3 --port COM8` 做限时调制，但仿真质量较差。先用 `--dry` 查看指标，且设备实际端口须以当次连接情况为准。
 
 ### 立体杯子轮廓原型
 
@@ -246,15 +256,27 @@ cd D:\Mima\SonicSurface
 
 ```powershell
 .\ultrasound_solver\.venv\Scripts\python.exe -X utf8 MyPatterns\my_patterns.py focusprobe --dry
-.\ultrasound_solver\.venv\Scripts\python.exe -X utf8 MyPatterns\my_patterns.py focusprobe --port COM8 --dist 0.12 --offset 0.04 --dur 8 --freq 200 --duty 0.2
+.\ultrasound_solver\.venv\Scripts\python.exe -X utf8 MyPatterns\my_patterns.py focusprobe --port COM8 --dist 0.12 --offset 0.04 --dur 8 --freq 130 --duty 0.2
 ```
 
-实物命令依次检查中心、+X、-X、+Z、-Z。每步按回车后以 200Hz/20% 调制
+实物命令依次检查中心、+X、-X、+Z、-Z。每步按回车后以 130 Hz、20% 占空比调制
 发射 8 秒，随后自动关闭；输入 q 回车可结束。可把 `--dur` 提至最多 15 秒，
 `--static` 则恢复连续静态对照。记录每步最强触点相对板中心在相机画面的
 上/下/左/右方，以及是否有对侧第二峰；不要拿 `boardcalibrate` 的箭头
 当作独立依据，因为那是手动选定的轴方向。中心正确但四轴整体旋转或镜像，
 应重新确认板轴方向；方向正确但对侧另有峰，则优先排查栅瓣。
+
+当前实验台实测方向为 `up-right`，即标定画面中 `+X` 朝上、`+Z` 朝右。
+用下面的命令在离板面 12 cm 处复核。四个点沿两轴各偏离阵列中心 4 cm，
+按左上、右上、右下、左下的顺序测试，每按一次回车发射 8 秒并自动关断。
+
+```powershell
+.\ultrasound_solver\.venv\Scripts\python.exe -X utf8 MyPatterns\my_patterns.py focusprobe --corners --orientation up-right --offset 0.04 --port COM8 --dist 0.12 --freq 130 --duty 0.2 --dur 8
+```
+
+板面四角标定时，按画面中的左上、右上、右下、左下依次选点，
+用 `A` 或 `D` 选 `up-right`，姿态稳定后按 `C` 保存。
+
 **实验性偏轴抑制**：周期阵列在远场有角度混叠，固定的 10.5mm 间距
 无法靠相位算法实现整个空间“只有一个峰”。`focusprobe --algorithm suppress`
 只针对目标高度附近 ±2cm 的有限三维区域，迭代寻找最强副峰，在副峰周围
@@ -272,7 +294,7 @@ x/z=+6cm 的角点未通过验收，会回退。该输出只预测理想阵列�
 .\ultrasound_solver\.venv\Scripts\python.exe -X utf8 MyPatterns\my_patterns.py focusprobe --algorithm suppress --point 0.04 0.04 --port COM8
 ```
 
-三条命令使用同一 200Hz/20% 调制、12cm 焦点高度、每次 8 秒自动关断。
+实物命令均以 130 Hz、20% 占空比调制，焦点高度为 12 cm，每次 8 秒后自动关断。
 比较目标点和对侧的触感；固件相位校正、阵元差异和反射未进入模型。
 用 `--span 0.03` 将发射限制到中心 x/z ±3cm；默认仍为 ±8cm。
 可用 `--lost 0.35` 减少短暂丢手引起的关断；离开画面仍会自动关断。
@@ -286,7 +308,7 @@ x/z=+6cm 的角点未通过验收，会回退。该输出只预测理想阵列�
 
 RealSense 彩色画面 → MediaPipe 21 点找到指定指尖(默认 `index_tip`,第 8 点)
 → 对齐的深度图反投影成相机三维坐标 → 两层高度标定的刚体变换得到阵列
-`(x,y,z)` → One-Euro 滤波 + 5 mm 死区 → 相位 → Modulator(200 Hz 调制)。
+`(x,y,z)` → One-Euro 滤波 + 5 mm 死区 → 相位 → Modulator（默认 130 Hz 调制）。
 `y` 是指尖离阵列面的实际高度。红圈是目标点,绿色区域是关键点骨架生成的
 近似 mask,不是逐像素深度分割。深度孔洞、指尖丢失或三维坐标越界时静默。
 
@@ -342,7 +364,7 @@ RMS ≤15mm、最大误差 ≤30mm,并强制 `focus`、中心 x/z ±3cm、y 9-16
 需要测试横向跟随时,两条命令都加 `--experimental-span 0.05`。
 
 跟踪画面显示 `ACTIVE (unchanged phase)` 时,图案仍由调制线程持续发射;
-结束统计会分别给出相位更新次数和焦点激活秒数,相位更新不是 200Hz 脉冲数。
+结束统计分别给出相位更新次数和焦点激活秒数。包络脉冲频率由 `--freq` 设置。
 若焦点反复
 静默,查看末尾逐帧诊断: `no_hand` 是手势未识别,`no_depth` 是指尖深度失效,
 `outside_x/y/z` 是超出实验范围,`steady` 是范围内但移动未超过当前死区。
